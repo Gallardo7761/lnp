@@ -79,9 +79,21 @@ Hay espacio hasta para 1024 zonas distintas, cada una con hasta 16 nodos distint
 
 La red es un árbol: todos los nodos buscan un camino hacia el **gateway**.
 
+### Roles
+
+El tipo de la dirección decide qué hace cada nodo:
+
+| Tipo | Elige padre | Emite beacons | Reenvía datos |
+|------|:-----------:|:-------------:|:-------------:|
+| Gateway | No (es la raíz, coste `0`) | Sí, y es el único que crea seq nuevos | Solo hacia abajo |
+| Root | Sí | Sí, si tiene ruta | Sí |
+| Leaf | Sí, solo entre gateways y roots | No | No |
+
+Los leaf ignoran los beacons de otros leaf y descartan el tráfico que no va dirigido a ellos, para ahorrar batería.
+
 ### Beacons
 
-El gateway emite beacons periódicos y los nodos con ruta los repiten a sus vecinos. Un beacon es una trama de tipo `1` con destino `#.3FF.F`, TTL 1 y 5B de payload:
+El gateway y los roots con ruta emiten beacons periódicos, cada uno con su propio temporizador. Un beacon recibido **no se retransmite**: cada nodo anuncia en su siguiente beacon su coste y el último seq que aceptó. Conviene añadir *jitter* al temporizador para evitar colisiones. Un beacon es una trama de tipo `1` con destino `#.3FF.F`, TTL 1 y 5B de payload:
 
 * Coste: 1B, saltos hasta el gateway (`255` = sin ruta)
 * Seq: 2B, lo crea **solo el gateway** y los demás lo repiten tal cual
@@ -89,9 +101,15 @@ El gateway emite beacons periódicos y los nodos con ruta los repiten a sus veci
 
 Reglas de cada nodo:
 
-* Elige como padre al vecino que le dé un coste **estrictamente menor** (con empate no cambia).
-* Solo acepta información **más nueva** (seq mayor). Así un beacon antiguo nunca crea bucles.
-* Si no oye a su padre en **5 min**, pierde la ruta y avisa una vez con coste `255` para que sus hijos la pierdan también.
+* Coste ofrecido = coste anunciado + 1.
+* Un beacon con coste `255` (*poison*) solo se tiene en cuenta si viene del padre: el nodo pierde la ruta.
+* Del **padre** acepta cualquier beacon con seq **más nuevo**, aunque el coste haya empeorado.
+* **Sin ruta**, acepta el primer beacon con seq **estrictamente más nuevo** que el último conocido. Los beacons con seq igual o antiguo pueden venir de sus propios hijos, que aún anuncian un camino a través de él, así que se ignoran para no crear bucles.
+* **Con ruta**, cambia a otro vecino solo si el seq es igual o más nuevo **y** el coste es **estrictamente menor** (con empate no cambia).
+* El seq se compara con aritmética serial de 16 bits, así que el paso de `65535` a `0` funciona.
+* Si no acepta un beacon nuevo de su padre en **5 min**, pierde la ruta y emite **3** beacons con coste `255` para que sus hijos la pierdan también.
+* Recibir varias veces el mismo seq **no** renueva la ruta. Lo que la mantiene viva es el periodo de beacon del gateway, que debe ser bastante menor que 5 min.
+* Si pasa **15 min** sin ruta, el nodo olvida el último seq. Así acepta de nuevo a un gateway reiniciado cuyo seq haya vuelto atrás. Para evitar esa espera, el gateway debería arrancar con un seq aleatorio o guardado en memoria no volátil.
 
 ### Reenvío
 
@@ -99,22 +117,26 @@ Al recibir una trama, un nodo hace esto en orden:
 
 
 1. Es un beacon → se procesa y no se reenvía. Si es de un tipo desconocido → se descarta.
-2. El Next hop no soy yo → se ignora (LoRa es un medio compartido).
-3. Es un duplicado (origen, SN) → se descarta.
-4. Aprende el camino de vuelta: el origen se alcanza por el Previous hop.
-5. El destino soy yo (o es multicast) → se entrega.
-6. TTL ≤ 1 → se descarta. Si no, se resta 1.
-7. Elige el siguiente salto, en este orden:
+2. El Next hop no soy yo (ni es broadcast para mí) → se ignora (LoRa es un medio compartido).
+3. El origen soy yo → se descarta (mi propia trama ha vuelto: hay un bucle).
+4. Es un duplicado (origen, SN) → se descarta.
+5. Aprende el camino de vuelta: el origen se alcanza por el Previous hop.
+6. El destino soy yo (o es broadcast para mí) → se entrega. Los broadcasts de datos no se reenvían.
+7. Soy leaf → se descarta.
+8. TTL ≤ 1 → se descarta. Si no, se resta 1.
+9. Elige el siguiente salto, en este orden:
    * Ruta aprendida hacia el destino
    * Misma zona → directo al destino
-   * Hacia el padre (gateway)
+   * Hacia el padre (el gateway no tiene padre)
    * Sin ruta → se descarta
+10. Si el siguiente salto es el nodo del que vino → se descarta (una trama nunca se devuelve).
+11. Previous hop = yo → se transmite.
 
-Una trama nunca se devuelve al nodo del que vino.
+Las tramas originadas por el propio nodo eligen el siguiente salto con las mismas reglas del paso 9.
 
 ### Rutas hacia abajo
 
-Las rutas hacia los nodos se aprenden al reenviar tráfico (paso 4), así que el gateway solo conoce a un nodo si este ha transmitido algo. Los nodos deben enviar datos periódicamente.
+Las rutas hacia los nodos se aprenden al reenviar tráfico (paso 5), así que el gateway solo conoce a un nodo si este ha transmitido algo. Los nodos deben enviar datos periódicamente.
 
 ### Parámetros
 
@@ -122,6 +144,8 @@ Las rutas hacia los nodos se aprenden al reenviar tráfico (paso 4), así que el
 |-----------|-------|
 | TTL por defecto | 8     |
 | Timeout de beacon | 5 min |
+| Beacons de poison al perder la ruta | 3     |
+| Olvido del seq sin ruta | 15 min |
 | Caducidad de rutas aprendidas | 60 min |
 | Rutas aprendidas por nodo | 128   |
 | Caché de duplicados | 16    |
